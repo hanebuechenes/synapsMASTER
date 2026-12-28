@@ -255,9 +255,31 @@ HTML_TEMPLATE = """<!doctype html>
       const res = await fetch('/api/log?unit=' + encodeURIComponent(unit));
       document.getElementById('logs').textContent = await res.text();
     }
+    async function loadDetail() {
+      try {
+        const res = await fetch('/api/detail');
+        const d = await res.json();
+        const ev = d.worker_eval || {};
+        const cat = d.catalog || {};
+        const funnel = document.getElementById('brain-funnel');
+        const evHtml = ev.pattern_sig
+          ? `<div class="row"><div class="left"><span class="led ${ev.clipping ? 'bad' : 'ok pulse'}"></span><span class="name">${ev.pattern_sig}</span></div><span class="sub">rew ${ev.reward ?? '-'} · rms ${ev.rms ?? '-'}</span></div>`
+          : '';
+        const schHtml = (cat.schemas || []).length
+          ? `<div class="chips">${cat.schemas.map(s => `<span class="chip">schema: <b>${s}</b></span>`).join('')}</div>`
+          : '';
+        const hitsHtml = (cat.brain_tables || []).slice(0, 10).map(h =>
+          `<div class="row"><span class="name">${h.schema}.${h.table}</span><span class="sub">pg</span></div>`
+        ).join('');
+        if (funnel && (evHtml || schHtml || hitsHtml)) {
+          funnel.insertAdjacentHTML('beforeend', evHtml + schHtml + hitsHtml);
+        }
+      } catch (_) {}
+    }
     refresh();
+    loadDetail();
     loadLog(currentUnit);
-    setInterval(refresh, 4000);
+    setInterval(() => { refresh(); loadDetail(); }, 4000);
   </script>
 </body>
 </html>
@@ -448,6 +470,80 @@ def collect_postgres_stats() -> dict[str, Any] | None:
     }
 
 
+def collect_worker_eval() -> dict[str, Any]:
+    rc, out = run_cmd(
+        ["journalctl", "-u", "synapsbrain-worker.service", "-n", "120", "--no-pager"],
+        timeout=3.0,
+    )
+    if rc != 0 or not out:
+        return {}
+    last: dict[str, Any] = {}
+    for line in out.splitlines():
+        s = line.strip()
+        for key in ("seed", "role", "pattern_sig", "reward"):
+            token = f'"{key}":'
+            if token in s:
+                val = s.split(token, 1)[1].strip().rstrip(",")
+                if key in ("role", "pattern_sig"):
+                    last[key] = val.strip('"')
+                else:
+                    try:
+                        last[key] = float(val) if "." in val else int(val)
+                    except ValueError:
+                        pass
+        for m in ("rms", "peak", "sub_energy", "spectral_centroid", "onset_density"):
+            token = f'"{m}":'
+            if token in s:
+                try:
+                    last[m] = float(s.split(token, 1)[1].strip().rstrip(","))
+                except ValueError:
+                    pass
+        if '"clipping":' in s:
+            last["clipping"] = "true" in s.lower()
+    return last
+
+
+def collect_pg_schemas_and_dsp_diff() -> dict[str, Any]:
+    dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
+    psql_base = (
+        ["psql", "-w", dsn, "-t", "-A", "-c"]
+        if dsn
+        else ["runuser", "-u", "postgres", "--", "psql", "-w", "-d", "synaps_brain", "-t", "-A", "-c"]
+    )
+    schemas: list[str] = []
+    rc, out = run_cmd(
+        psql_base + ["SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' ORDER BY schema_name;"],
+        timeout=3.0,
+    )
+    if rc == 0 and out:
+        schemas = [x.strip() for x in out.splitlines() if x.strip()]
+
+    brain_hits: list[dict[str, Any]] = []
+    rc2, out2 = run_cmd(
+        psql_base + [
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_schema NOT IN ('pg_catalog','information_schema') "
+            "AND (table_name ~ '(loop|pattern|brain|dsp|candidate|score|qd|bundle|seed|release)' OR table_schema <> 'public') "
+            "ORDER BY table_schema, table_name LIMIT 40;"
+        ],
+        timeout=3.0,
+    )
+    if rc2 == 0 and out2:
+        for line in out2.splitlines():
+            if "|" in line:
+                sch, tbl = line.split("|", 1)
+                brain_hits.append({"schema": sch.strip(), "table": tbl.strip()})
+
+    dsp_dir = OPT_ROOT / "synapsDSP"
+    so_stems = sorted({f.stem for f in dsp_dir.rglob("*.so")}) if dsp_dir.exists() else []
+    return {
+        "schemas": schemas,
+        "brain_tables": brain_hits,
+        "dsp_so_count": len(so_stems),
+        "dsp_so_sample": so_stems[:24],
+    }
+
+
 def collect_status() -> dict[str, Any]:
     units_out: dict[str, Any] = {}
     for key, unit in ALLOWED_UNITS.items():
@@ -527,6 +623,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, collect_status())
         elif parsed.path == "/api/brain":
             self._send_json(200, collect_brain_stats())
+        elif parsed.path == "/api/detail":
+            self._send_json(200, {"worker_eval": collect_worker_eval(), "catalog": collect_pg_schemas_and_dsp_diff()})
         elif parsed.path == "/api/log":
             unit = "synapsbrain-worker.service"
             if "unit=" in parsed.query:
