@@ -234,12 +234,22 @@ def collect_postgres_stats() -> dict[str, Any] | None:
         host = os.environ.get("SYNAPS_PG_HOST", "127.0.0.1")
         port = os.environ.get("SYNAPS_PG_PORT", "5432")
         db = os.environ.get("SYNAPS_PG_DB", "synaps_brain")
-        user = os.environ.get("SYNAPS_PG_USER", "synaps")
+        user = os.environ.get("SYNAPS_PG_USER", "synaps_brain")
         pw = os.environ.get("SYNAPS_PG_PASSWORD", "")
         auth = f"{user}:{pw}@" if pw else f"{user}@"
         dsn = f"postgresql://{auth}{host}:{port}/{db}"
 
-    # 1) psycopg / psycopg2 falls vorhanden
+    target_tables = [
+        "loops",
+        "pattern_candidates",
+        "pattern_scores",
+        "brain_decisions",
+        "loop_links_v2",
+        "dsp_module_registry",
+        "wav_evaluations",
+    ]
+
+    # 1) psycopg / psycopg2
     for mod_name in ("psycopg", "psycopg2"):
         try:
             mod = __import__(mod_name)
@@ -247,45 +257,60 @@ def collect_postgres_stats() -> dict[str, Any] | None:
                 with conn.cursor() as cur:
                     cur.execute("SELECT pg_database_size(current_database())")
                     db_bytes = int(cur.fetchone()[0])
-                    tables = [
-                        "loops",
-                        "pattern_candidates",
-                        "pattern_scores",
-                        "brain_decisions",
-                        "loop_links_v2",
-                        "dsp_module_registry",
-                    ]
+                    cur.execute(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+                    )
+                    existing = {r[0] for r in cur.fetchall()}
+                    chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
                     counts: dict[str, int] = {}
-                    for t in tables:
+                    for t in chosen:
                         try:
-                            cur.execute(f"SELECT COUNT(*) FROM {t}")
+                            cur.execute(f'SELECT COUNT(*) FROM public."{t}"')
                             counts[t] = int(cur.fetchone()[0])
                         except Exception:
                             conn.rollback()
-                    return {"backend": "postgres", "db_bytes": db_bytes, "tables": counts}
+                    return {
+                        "backend": "postgres",
+                        "db_bytes": db_bytes,
+                        "db_size_gb": round(db_bytes / (1024**3), 2),
+                        "tables": counts,
+                    }
         except Exception:
             continue
 
-    # 2) Fallback auf psql via subprocess
-    sql = (
-        "SELECT json_build_object("
-        "'backend','postgres',"
-        "'db_bytes',pg_database_size(current_database()),"
-        "'loops',(SELECT count(*) FROM loops),"
-        "'pattern_candidates',(SELECT count(*) FROM pattern_candidates),"
-        "'pattern_scores',(SELECT count(*) FROM pattern_scores),"
-        "'brain_decisions',(SELECT count(*) FROM brain_decisions)"
-        ");"
+    # 2) psql Fallback (schemabewusst, kein Alles-oder-Nichts-Subselect)
+    list_sql = "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;"
+    rc_sz, out_sz = run_cmd(
+        ["psql", dsn, "-t", "-A", "-c", "SELECT pg_database_size(current_database());"],
+        timeout=3.0,
     )
-    rc, out = run_cmd(["psql", dsn, "-t", "-A", "-c", sql], timeout=3.0)
-    if rc == 0 and out:
-        try:
-            data = json.loads(out.splitlines()[-1])
-            tables = {k: int(v) for k, v in data.items() if k not in {"backend", "db_bytes"}}
-            return {"backend": "postgres", "db_bytes": int(data.get("db_bytes", 0)), "tables": tables}
-        except Exception:
-            return None
-    return None
+    if rc_sz != 0 or not out_sz:
+        return None
+    try:
+        db_bytes = int(out_sz.splitlines()[-1].strip())
+    except Exception:
+        return None
+
+    rc_tb, out_tb = run_cmd(["psql", dsn, "-t", "-A", "-c", list_sql], timeout=3.0)
+    existing = set(out_tb.splitlines()) if rc_tb == 0 else set()
+    chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
+    counts = {}
+    for t in chosen:
+        rc_c, out_c = run_cmd(
+            ["psql", dsn, "-t", "-A", "-c", f'SELECT count(*) FROM public."{t}";'],
+            timeout=3.0,
+        )
+        if rc_c == 0 and out_c:
+            try:
+                counts[t] = int(out_c.splitlines()[-1].strip())
+            except Exception:
+                pass
+    return {
+        "backend": "postgres",
+        "db_bytes": db_bytes,
+        "db_size_gb": round(db_bytes / (1024**3), 2),
+        "tables": counts,
+    }
 
 
 def collect_status() -> dict[str, Any]:
