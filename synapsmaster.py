@@ -226,6 +226,68 @@ def collect_modules() -> list[dict[str, Any]]:
     return out
 
 
+
+
+def collect_postgres_stats() -> dict[str, Any] | None:
+    dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
+    if not dsn:
+        host = os.environ.get("SYNAPS_PG_HOST", "127.0.0.1")
+        port = os.environ.get("SYNAPS_PG_PORT", "5432")
+        db = os.environ.get("SYNAPS_PG_DB", "synaps_brain")
+        user = os.environ.get("SYNAPS_PG_USER", "synaps")
+        pw = os.environ.get("SYNAPS_PG_PASSWORD", "")
+        auth = f"{user}:{pw}@" if pw else f"{user}@"
+        dsn = f"postgresql://{auth}{host}:{port}/{db}"
+
+    # 1) psycopg / psycopg2 falls vorhanden
+    for mod_name in ("psycopg", "psycopg2"):
+        try:
+            mod = __import__(mod_name)
+            with mod.connect(dsn, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_database_size(current_database())")
+                    db_bytes = int(cur.fetchone()[0])
+                    tables = [
+                        "loops",
+                        "pattern_candidates",
+                        "pattern_scores",
+                        "brain_decisions",
+                        "loop_links_v2",
+                        "dsp_module_registry",
+                    ]
+                    counts: dict[str, int] = {}
+                    for t in tables:
+                        try:
+                            cur.execute(f"SELECT COUNT(*) FROM {t}")
+                            counts[t] = int(cur.fetchone()[0])
+                        except Exception:
+                            conn.rollback()
+                    return {"backend": "postgres", "db_bytes": db_bytes, "tables": counts}
+        except Exception:
+            continue
+
+    # 2) Fallback auf psql via subprocess
+    sql = (
+        "SELECT json_build_object("
+        "'backend','postgres',"
+        "'db_bytes',pg_database_size(current_database()),"
+        "'loops',(SELECT count(*) FROM loops),"
+        "'pattern_candidates',(SELECT count(*) FROM pattern_candidates),"
+        "'pattern_scores',(SELECT count(*) FROM pattern_scores),"
+        "'brain_decisions',(SELECT count(*) FROM brain_decisions)"
+        ");"
+    )
+    rc, out = run_cmd(["psql", dsn, "-t", "-A", "-c", sql], timeout=3.0)
+    if rc == 0 and out:
+        try:
+            data = json.loads(out.splitlines()[-1])
+            tables = {k: int(v) for k, v in data.items() if k not in {"backend", "db_bytes"}}
+            return {"backend": "postgres", "db_bytes": int(data.get("db_bytes", 0)), "tables": tables}
+        except Exception:
+            return None
+    return None
+
+
 def collect_status() -> dict[str, Any]:
     units_out: dict[str, Any] = {}
     for key, unit in ALLOWED_UNITS.items():
@@ -244,7 +306,7 @@ def collect_status() -> dict[str, Any]:
     return {
         "units": units_out,
         "ports": ports_out,
-        "brain": collect_brain_stats(),
+        "brain": collect_postgres_stats() or collect_brain_stats(),
         "modules": collect_modules(),
         "manifests": {"synapsdsp_bundles": dsp_bundles, "synapsdsp_so_modules": dsp_so_modules},
     }
