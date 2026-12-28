@@ -62,7 +62,7 @@ HTML_TEMPLATE = """<!doctype html>
   </style>
 </head>
 <body>
-  <h1>synapsMASTER // /opt @ audio</h1>
+  <h1>synapsMASTER // /opt @ <span id="hostmeta">audio</span></h1>
   <div class="grid">
     <div class="card">
       <h2>systemd Units</h2>
@@ -116,8 +116,15 @@ HTML_TEMPLATE = """<!doctype html>
       const funnel = `
         <div class="row"><span class="muted">candidates → scored → loops</span><strong>${t.pattern_candidates ?? 0} → ${t.pattern_scores ?? 0} → ${t.loops ?? 0}</strong></div>
         <div class="row"><span class="muted">links / v2 / pinned</span><strong>${t.loop_links ?? 0} / ${t.loop_links_v2 ?? 0} / ${t.pinned_bundles ?? 0}</strong></div>`;
+      const hm = data.host_info || {};
+      if (hm.lxc || hm.ip) {
+        document.getElementById('hostmeta').textContent = `${hm.lxc || 'audio'} (${hm.ip || 'local'})`;
+      }
+      const backendLabel = b.backend === 'postgres'
+        ? `postgres · ${b.db_size_gb ?? '?'} GB`
+        : (b.db_path ? b.db_path.split('/').pop() : 'MISSING');
       document.getElementById('brain').innerHTML =
-        `<div class="row"><strong>synapsBrain DB</strong><span class="${b.db_path ? 'ok' : 'bad'}" title="${b.db_path || ''}">${b.db_path ? b.db_path.split('/').pop() : 'MISSING'}</span></div>` +
+        `<div class="row"><strong>synapsBrain DB</strong><span class="${(b.backend === 'postgres' || b.db_path) ? 'ok' : 'bad'}" title="${b.db_path || b.backend || ''}">${backendLabel}</span></div>` +
         funnel + tablesHtml;
 
       document.getElementById('modules').innerHTML = data.modules.map(m =>
@@ -258,6 +265,10 @@ def collect_postgres_stats() -> dict[str, Any] | None:
         "loop_links_v2",
         "dsp_module_registry",
         "wav_evaluations",
+        "orders",
+        "products",
+        "support_tickets",
+        "audit_log",
     ]
 
     # 1) psycopg / psycopg2
