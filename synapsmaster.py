@@ -112,8 +112,13 @@ HTML_TEMPLATE = """<!doctype html>
       const tablesHtml = Object.entries(b.tables || {}).map(([t, c]) =>
         `<div class="row"><span class="muted">${t}</span><strong>${c}</strong></div>`
       ).join('') || '<div class="muted">Keine Tabellen erkannt</div>';
+      const t = b.tables || {};
+      const funnel = `
+        <div class="row"><span class="muted">candidates → scored → loops</span><strong>${t.pattern_candidates ?? 0} → ${t.pattern_scores ?? 0} → ${t.loops ?? 0}</strong></div>
+        <div class="row"><span class="muted">links / v2 / pinned</span><strong>${t.loop_links ?? 0} / ${t.loop_links_v2 ?? 0} / ${t.pinned_bundles ?? 0}</strong></div>`;
       document.getElementById('brain').innerHTML =
-        `<div class="row"><strong>synapsBrain DB</strong><span class="${b.db_path ? 'ok' : 'bad'}">${b.db_path ? b.db_path.split('/').pop() : 'MISSING'}</span></div>` + tablesHtml;
+        `<div class="row"><strong>synapsBrain DB</strong><span class="${b.db_path ? 'ok' : 'bad'}" title="${b.db_path || ''}">${b.db_path ? b.db_path.split('/').pop() : 'MISSING'}</span></div>` +
+        funnel + tablesHtml;
 
       document.getElementById('modules').innerHTML = data.modules.map(m =>
         `<div class="row"><span><strong>${m.name}</strong> <span class="muted">(${m.owner})</span></span><span class="${m.exists ? 'ok' : 'bad'}">${m.exists ? m.entries + ' items' : 'MISSING'}</span></div>`
@@ -163,12 +168,23 @@ def discover_brain_db() -> Path | None:
             return p
     if not BRAIN_DIR.exists():
         return None
-    candidates = sorted(
-        list(BRAIN_DIR.glob("*.db")) + list(BRAIN_DIR.glob("*.sqlite*")) + list(BRAIN_DIR.glob("**/*.db")),
-        key=lambda x: x.stat().st_size if x.exists() else 0,
+    top_candidates = sorted(
+        [x for x in list(BRAIN_DIR.glob("*.db")) + list(BRAIN_DIR.glob("*.sqlite*")) if x.is_file()],
+        key=lambda x: x.stat().st_mtime,
         reverse=True,
     )
-    return candidates[0] if candidates else None
+    if top_candidates:
+        return top_candidates[0]
+    fallback = sorted(
+        [
+            x
+            for x in BRAIN_DIR.rglob("*.db")
+            if x.is_file() and "backup" not in str(x).lower() and "cutover" not in str(x).lower()
+        ],
+        key=lambda x: x.stat().st_mtime,
+        reverse=True,
+    )
+    return fallback[0] if fallback else None
 
 
 def collect_brain_stats() -> dict[str, Any]:
@@ -223,13 +239,14 @@ def collect_status() -> dict[str, Any]:
 
     dsp_dir = OPT_ROOT / "synapsDSP"
     dsp_bundles = len(list(dsp_dir.glob("*.synapsdsp"))) if dsp_dir.exists() else 0
+    dsp_so_modules = len(list(dsp_dir.rglob("*.so"))) if dsp_dir.exists() else 0
 
     return {
         "units": units_out,
         "ports": ports_out,
         "brain": collect_brain_stats(),
         "modules": collect_modules(),
-        "manifests": {"synapsdsp_bundles": dsp_bundles},
+        "manifests": {"synapsdsp_bundles": dsp_bundles, "synapsdsp_so_modules": dsp_so_modules},
     }
 
 
@@ -264,6 +281,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
         elif parsed.path == "/api/status":
             self._send_json(200, collect_status())
+        elif parsed.path == "/api/brain":
+            self._send_json(200, collect_brain_stats())
         elif parsed.path == "/api/log":
             unit = "synapsbrain-worker.service"
             if "unit=" in parsed.query:
