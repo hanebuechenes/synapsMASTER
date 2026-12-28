@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""synapsMASTER - Control panel for /opt synaps universe with synapsBrain SQLite telemetry."""
+"""synapsMASTER - Full-viewport rack control panel for the synaps universe."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import html
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 
 OPT_ROOT = Path(os.environ.get("SYNAPS_OPT_ROOT", "/opt"))
 BRAIN_DIR = Path(os.environ.get("SYNAPS_BRAIN_DIR", str(OPT_ROOT / "synapsBrain")))
+DSP_DIR = Path(os.environ.get("SYNAPS_DSP_DIR", str(OPT_ROOT / "synapsDSP")))
 
 MODULES: list[str] = [
     "synapsBINAURAL",
@@ -28,20 +30,22 @@ MODULES: list[str] = [
     "synapsTRACK",
 ]
 
-ALLOWED_UNITS: dict[str, str] = {
-    "synapsbrain-worker": "synapsbrain-worker.service",
-    "synaps-sample-web": "synaps-sample-web.service",
-    "synaps-binaural-admin": "synaps-binaural-admin.service",
-    "synapsneuro-renderer": "synapsneuro-renderer.service",
-}
+SEED_UNITS: list[str] = [
+    "synapsbrain-worker.service",
+    "synaps-sample-web.service",
+    "synaps-binaural-admin.service",
+    "synapsneuro-renderer.service",
+    "synapsmaster.service",
+]
 
 PORT_CHECKS: list[dict[str, Any]] = [
+    {"name": "synapsMASTER", "host": "127.0.0.1", "port": 8090, "proto": "tcp"},
     {"name": "synapsBINAURAL Admin", "host": "127.0.0.1", "port": 8096, "proto": "tcp"},
     {"name": "synapsNEURO Stream", "host": "127.0.0.1", "port": 8097, "proto": "tcp"},
     {"name": "synapsNEURO UDP", "host": "127.0.0.1", "port": 18765, "proto": "udp"},
 ]
 
-HTML_TEMPLATE = """<!doctype html>
+HTML_TEMPLATE = r"""<!doctype html>
 <html lang="de">
 <head>
   <meta charset="utf-8" />
@@ -49,81 +53,126 @@ HTML_TEMPLATE = """<!doctype html>
   <title>synapsMASTER // Rack</title>
   <style>
     :root {
-      --bg: #090c10;
-      --panel: #10151c;
-      --panel-2: #151c26;
-      --line: #232d3b;
-      --line-hi: #344459;
+      --bg: #070a0e;
+      --panel: #0e131a;
+      --panel-2: #141c26;
+      --line: #222d3b;
+      --line-hi: #36485e;
       --fg: #e6edf3;
-      --muted: #7d8999;
+      --muted: #7d8b9c;
       --ok: #3fb950;
       --warn: #d29922;
       --bad: #f85149;
       --accent: #58a6ff;
+      --violet: #a371f7;
     }
     * { box-sizing: border-box; }
-    html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .shell { height: 100vh; display: grid; grid-template-rows: 40px 1fr 168px; gap: 8px; padding: 8px; overflow: hidden; }
-    .topbar {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0 12px;
+    html, body {
+      width: 100%; height: 100%; margin: 0; overflow: hidden;
+      background: var(--bg); color: var(--fg);
+      font: 11.5px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .06em; }
-    .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .pill { background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--muted); font-size: 11px; }
+    .app {
+      width: 99vw; height: 98.5vh; margin: 0.75vh auto;
+      display: grid; grid-template-rows: 36px minmax(180px, 1fr) 8px var(--log-h, 185px);
+      gap: 6px;
+    }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: .07em; white-space: nowrap; }
+    .pills { display: flex; align-items: center; gap: 6px; overflow: hidden; }
+    .pill {
+      background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px;
+      padding: 2px 8px; color: var(--muted); font-size: 10.5px; white-space: nowrap;
+    }
     .pill strong { color: var(--fg); }
-    .led { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); box-shadow: 0 0 6px currentColor; }
-    .led.ok { background: var(--ok); color: var(--ok); }
-    .led.bad { background: var(--bad); color: var(--bad); }
-    .led.pulse { animation: blink 1.1s infinite; }
-    @keyframes blink { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
-    .main { display: grid; grid-template-columns: 1.15fr 1.15fr .9fr; gap: 8px; min-height: 0; }
+    .led { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--muted); }
+    .led.ok { background: var(--ok); box-shadow: 0 0 7px var(--ok); }
+    .led.warn { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
+    .led.bad { background: var(--bad); box-shadow: 0 0 7px var(--bad); }
+    .led.ping { animation: ping .45s ease-out; }
+    @keyframes ping { 0% { transform: scale(1.55); filter: brightness(1.6); } 100% { transform: scale(1); filter: none; } }
+
+    .grid {
+      display: grid; grid-template-columns: 1.05fr 1.35fr 1.05fr; gap: 6px;
+      min-height: 0; overflow: hidden;
+    }
+    .col { display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: hidden; }
     .card {
       background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
-      padding: 8px 10px; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+      padding: 7px 9px; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
     }
-    .card-hdr {
-      display: flex; align-items: center; justify-content: space-between;
-      border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 6px;
-      font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    .card.grow { flex: 1 1 auto; }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      border-bottom: 1px solid var(--line); padding-bottom: 4px; margin-bottom: 5px;
+      font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted);
+      flex-shrink: 0;
     }
-    .card-hdr strong { color: var(--fg); }
-    .scroll { overflow: auto; flex: 1; padding-right: 2px; }
+    .hdr strong { color: var(--fg); }
+    .scroll { overflow: auto; flex: 1 1 auto; min-height: 0; padding-right: 2px; }
     .row {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
-      padding: 4px 0; border-bottom: 1px solid rgba(35,45,59,.55);
+      padding: 3px 0; border-bottom: 1px solid rgba(34,45,59,.5);
     }
     .row:last-child { border-bottom: none; }
-    .left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .left { display: flex; align-items: center; gap: 6px; min-width: 0; }
     .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-    .sub { color: var(--muted); font-size: 10px; }
+    .sub { color: var(--muted); font-size: 10px; white-space: nowrap; }
     .btns { display: flex; gap: 3px; flex-shrink: 0; }
-    button {
+    button, input {
       background: var(--panel-2); color: var(--fg); border: 1px solid var(--line-hi);
-      border-radius: 4px; padding: 2px 6px; font: 10px/1.2 inherit; cursor: pointer;
+      border-radius: 4px; padding: 2px 6px; font: 10px/1.25 inherit;
     }
-    button:hover { border-color: var(--accent); color: var(--accent); }
-    .bar-wrap { margin: 5px 0 7px; }
-    .bar-label { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 2px; }
-    .bar { height: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
-    .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
-    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-    .chip { background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; font-size: 10px; color: var(--muted); }
+    button { cursor: pointer; }
+    button:hover, button.active { border-color: var(--accent); color: var(--accent); }
+    input { width: 120px; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 6px; flex-shrink: 0; }
+    .kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+    .kpi .k { font-size: 9.5px; color: var(--muted); text-transform: uppercase; }
+    .kpi .v { font-size: 12px; font-weight: 700; color: var(--fg); margin-top: 1px; }
+
+    .bar-row { margin: 4px 0; }
+    .bar-meta { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 2px; }
+    .bar-meta b { color: var(--fg); }
+    .bar { height: 5px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+    .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--violet), var(--ok)); }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+    .chip { background: var(--panel-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; font-size: 9.5px; color: var(--muted); }
     .chip b { color: var(--fg); }
+
+    .spark { width: 100%; height: 34px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; display: block; flex-shrink: 0; }
     .ok { color: var(--ok); }
+    .warn { color: var(--warn); }
     .bad { color: var(--bad); }
-    pre {
-      margin: 0; flex: 1; overflow: auto; background: var(--bg); border: 1px solid var(--line);
-      border-radius: 4px; padding: 6px 8px; font-size: 11px; color: #c9d1d9;
+
+    .splitter {
+      height: 8px; cursor: ns-resize; display: flex; align-items: center; justify-content: center;
+      border-radius: 4px; background: transparent;
     }
-    @media (max-width: 1080px) {
-      .shell { height: auto; overflow: auto; grid-template-rows: auto auto 220px; }
-      .main { grid-template-columns: 1fr; }
+    .splitter::before {
+      content: ""; width: 64px; height: 3px; border-radius: 999px; background: var(--line-hi);
+    }
+    .splitter:hover::before { background: var(--accent); }
+
+    pre {
+      margin: 0; flex: 1 1 auto; min-height: 0; overflow: auto;
+      background: var(--bg); border: 1px solid var(--line); border-radius: 4px;
+      padding: 6px 8px; font-size: 10.5px; color: #c9d1d9;
+    }
+    @media (max-width: 1120px) {
+      html, body { overflow: auto; }
+      .app { height: auto; min-height: 98vh; grid-template-rows: auto auto 8px 240px; }
+      .grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <div class="shell">
+  <div class="app" id="app">
     <header class="topbar">
       <div class="brand">
         <span id="poll-led" class="led ok"></span>
@@ -134,40 +183,76 @@ HTML_TEMPLATE = """<!doctype html>
         <span class="pill">LOAD <strong id="load-val">-</strong></span>
         <span class="pill">MEM <strong id="mem-val">-</strong></span>
         <span class="pill">DB <strong id="db-val">-</strong></span>
-        <span class="pill">DSP .SO <strong id="so-val">-</strong></span>
+        <span class="pill">DSP <strong id="dsp-val">-</strong></span>
+        <span class="pill">EVAL <strong id="eval-val">-</strong></span>
       </div>
     </header>
 
-    <main class="main">
-      <section class="card">
-        <div class="card-hdr"><strong>systemd Workers</strong><span id="unit-summary">0/0</span></div>
-        <div class="scroll" id="units"></div>
-        <div class="card-hdr" style="margin-top:8px;"><strong>Sockets &amp; Probes</strong><span id="sock-summary">-</span></div>
-        <div id="ports"></div>
-      </section>
+    <main class="grid">
+      <div class="col">
+        <section class="card grow">
+          <div class="hdr"><strong>systemd Services</strong><span id="unit-summary">-</span></div>
+          <div class="scroll" id="units"></div>
+        </section>
+        <section class="card">
+          <div class="hdr"><strong>Sockets &amp; Probes</strong><span id="sock-summary">-</span></div>
+          <div id="ports"></div>
+        </section>
+      </div>
 
-      <section class="card">
-        <div class="card-hdr"><strong>synapsBrain DB</strong><span id="db-backend">-</span></div>
-        <div class="scroll">
-          <div class="bar-wrap">
-            <div class="bar-label"><span>Storage (vs. 64 GB quota)</span><span id="db-quota">-</span></div>
+      <div class="col">
+        <section class="card">
+          <div class="hdr"><strong>synapsBrain Activity &amp; Worker Eval</strong><span id="db-backend">-</span></div>
+          <div class="kpi-grid">
+            <div class="kpi"><div class="k">Reward</div><div class="v" id="k-rew">-</div></div>
+            <div class="kpi"><div class="k">RMS / Peak</div><div class="v" id="k-rms">-</div></div>
+            <div class="kpi"><div class="k">Sub Energy</div><div class="v" id="k-sub">-</div></div>
+            <div class="kpi"><div class="k">Seed / Role</div><div class="v" id="k-seed">-</div></div>
+          </div>
+          <canvas class="spark" id="spark" width="600" height="34"></canvas>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Storage Quota</span><span id="db-quota">-</span></div>
             <div class="bar"><i id="db-bar" style="width:0%"></i></div>
           </div>
-          <div id="brain-funnel"></div>
-          <div class="chips" id="brain-chips"></div>
-        </div>
-      </section>
+        </section>
 
-      <section class="card">
-        <div class="card-hdr"><strong>/opt Universe</strong><span id="mod-count">0</span></div>
-        <div class="scroll" id="modules"></div>
-      </section>
+        <section class="card grow">
+          <div class="hdr">
+            <strong>Tensors, Schemas &amp; DB Tables</strong>
+            <div class="btns">
+              <button id="tab-schemas" class="active" onclick="setBrainTab('schemas')">schemas</button>
+              <button id="tab-tensors" onclick="setBrainTab('tensors')">tensors</button>
+              <button id="tab-tables" onclick="setBrainTab('tables')">tables</button>
+            </div>
+          </div>
+          <div class="scroll" id="brain-body"></div>
+        </section>
+      </div>
+
+      <div class="col">
+        <section class="card grow">
+          <div class="hdr">
+            <strong>synapsDSP Analysis Path</strong>
+            <input id="dsp-filter" placeholder="filter .so / engine..." oninput="renderDsp()" />
+          </div>
+          <div class="sub" id="dsp-path" style="margin-bottom:4px;word-break:break-all;">/opt/synapsDSP</div>
+          <div class="chips" id="dsp-stats" style="margin-bottom:5px;"></div>
+          <div class="scroll" id="dsp-list"></div>
+        </section>
+        <section class="card">
+          <div class="hdr"><strong>/opt Universe</strong><span id="mod-count">-</span></div>
+          <div id="modules"></div>
+        </section>
+      </div>
     </main>
 
+    <div class="splitter" id="splitter" title="Ziehen, um das Log nach oben zu vergrößern"></div>
+
     <section class="card">
-      <div class="card-hdr">
+      <div class="hdr">
         <strong>Live Log · <span id="log-unit">synapsbrain-worker.service</span></strong>
         <div class="btns">
+          <button id="freeze-btn" onclick="toggleFreeze()">freeze</button>
           <button onclick="loadLog(currentUnit)">refresh</button>
           <button onclick="document.getElementById('logs').textContent=''">clear</button>
         </div>
@@ -178,45 +263,107 @@ HTML_TEMPLATE = """<!doctype html>
 
   <script>
     let currentUnit = 'synapsbrain-worker.service';
-    function barRow(label, val, max) {
-      const pct = max > 0 ? Math.min(100, Math.round((val / max) * 100)) : 0;
-      return `<div class="bar-wrap"><div class="bar-label"><span>${label}</span><strong>${Number(val).toLocaleString()}</strong></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+    let brainTab = 'schemas';
+    let lastDetail = {};
+    let lastStatus = {};
+    let frozen = false;
+    const rewardHistory = [];
+
+    function setBrainTab(t) {
+      brainTab = t;
+      for (const id of ['schemas','tensors','tables']) {
+        document.getElementById('tab-' + id).classList.toggle('active', id === t);
+      }
+      renderBrain();
+    }
+    function toggleFreeze() {
+      frozen = !frozen;
+      document.getElementById('freeze-btn').classList.toggle('active', frozen);
+    }
+    function drawSpark() {
+      const c = document.getElementById('spark');
+      const ctx = c.getContext('2d');
+      ctx.clearRect(0, 0, c.width, c.height);
+      if (rewardHistory.length < 2) return;
+      const min = Math.min(...rewardHistory), max = Math.max(...rewardHistory);
+      const span = (max - min) || 1;
+      ctx.strokeStyle = '#3fb950';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      rewardHistory.forEach((v, i) => {
+        const x = (i / (rewardHistory.length - 1)) * (c.width - 8) + 4;
+        const y = c.height - 5 - ((v - min) / span) * (c.height - 10);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+    function renderBrain() {
+      const b = lastStatus.brain || {};
+      const cat = lastDetail.catalog || {};
+      const ev = lastDetail.worker_eval || {};
+      const el = document.getElementById('brain-body');
+      const t = b.tables || {};
+
+      if (brainTab === 'schemas') {
+        const schemas = cat.schemas || [];
+        const counts = cat.schema_table_counts || {};
+        const hits = cat.brain_tables || [];
+        const evLine = ev.pattern_sig
+          ? `<div class="row"><div class="left"><span class="led ${ev.clipping ? 'bad' : 'ok'}"></span><span class="name">${ev.pattern_sig}</span></div><span class="sub">centroid ${ev.spectral_centroid ?? '-'} · onset ${ev.onset_density ?? '-'}</span></div>`
+          : '';
+        const schChips = schemas.map(s => `<span class="chip">${s}: <b>${counts[s] ?? '?'}</b></span>`).join('');
+        const rows = hits.slice(0, 28).map(h =>
+          `<div class="row"><span class="name">${h.schema}.${h.table}</span><span class="sub">${h.rows ?? 'pg'}</span></div>`
+        ).join('');
+        el.innerHTML = evLine + `<div class="chips" style="margin-bottom:5px;">${schChips}</div>` + rows;
+      } else if (brainTab === 'tensors') {
+        const tRows = (cat.tensor_tables || []);
+        const summary = cat.tensor_summary || {};
+        const chips = Object.entries(summary).map(([k,v]) => `<span class="chip">${k}: <b>${v}</b></span>`).join('');
+        const rows = tRows.map(r =>
+          `<div class="row"><span class="name">${r.schema}.${r.table}</span><span class="sub">${r.rows ?? '-'} rows</span></div>`
+        ).join('') || '<div class="sub">Keine Tensor-Tabellen gefunden.</div>';
+        el.innerHTML = `<div class="chips" style="margin-bottom:5px;">${chips}</div>` + rows;
+      } else {
+        const entries = Object.entries(t);
+        const maxV = Math.max(1, ...entries.map(([,v]) => Number(v) || 0));
+        el.innerHTML = entries.map(([k,v]) => {
+          const pct = Math.min(100, Math.round((Number(v) / maxV) * 100));
+          return `<div class="bar-row"><div class="bar-meta"><span>${k}</span><b>${Number(v).toLocaleString()}</b></div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+        }).join('') || '<div class="sub">Keine Tabellen-Counts.</div>';
+      }
+    }
+    function renderDsp() {
+      const cat = lastDetail.catalog || {};
+      const q = (document.getElementById('dsp-filter').value || '').toLowerCase().trim();
+      const items = (cat.dsp_modules || []).filter(m => !q || m.name.toLowerCase().includes(q) || m.path.toLowerCase().includes(q));
+      document.getElementById('dsp-path').textContent = cat.dsp_path || '/opt/synapsDSP';
+      document.getElementById('dsp-stats').innerHTML = [
+        `<span class="chip">.so: <b>${cat.dsp_so_count ?? 0}</b></span>`,
+        `<span class="chip">bundles: <b>${cat.dsp_bundle_count ?? 0}</b></span>`,
+        `<span class="chip">registry: <b>${cat.dsp_registry_count ?? '-'}</b></span>`,
+        `<span class="chip">audits: <b>${cat.dsp_audit_runs ?? '-'}</b></span>`,
+      ].join('');
+      document.getElementById('dsp-list').innerHTML = items.slice(0, 120).map(m =>
+        `<div class="row"><div class="left"><span class="led ok"></span><span class="name" title="${m.path}">${m.name}</span></div><span class="sub">${m.kb} KB</span></div>`
+      ).join('') || '<div class="sub">Kein Treffer.</div>';
     }
     async function refresh() {
       const led = document.getElementById('poll-led');
-      led.classList.add('pulse');
+      led.classList.add('ping');
       try {
-        const res = await fetch('/api/status');
-        const data = await res.json();
-        const hm = data.host_info || {};
+        const [stRes, dtRes] = await Promise.all([fetch('/api/status'), fetch('/api/detail')]);
+        lastStatus = await stRes.json();
+        lastDetail = await dtRes.json();
+
+        const hm = lastStatus.host_info || {};
         document.getElementById('hostmeta').textContent = `${hm.lxc || 'audio'} · ${hm.ip || 'local'}`;
-        document.getElementById('load-val').textContent = hm.load1 ?? '-';
+        const loadEl = document.getElementById('load-val');
+        loadEl.textContent = hm.load1 ?? '-';
+        loadEl.className = (hm.load1 || 0) > (hm.cpus || 4) * 1.5 ? 'bad' : ((hm.load1 || 0) > (hm.cpus || 4) ? 'warn' : '');
         document.getElementById('mem-val').textContent = (hm.mem_pct ?? '-') + '%';
-        document.getElementById('so-val').textContent = data.manifests?.synapsdsp_so_modules ?? 0;
 
-        const entries = Object.entries(data.units || {});
-        const upUnits = entries.filter(([,v]) => v.active === 'active').length;
-        document.getElementById('unit-summary').textContent = `${upUnits}/${entries.length} UP`;
-        document.getElementById('units').innerHTML = entries.map(([key, info]) => {
-          const ok = info.active === 'active';
-          return `<div class="row">
-            <div class="left"><span class="led ${ok ? 'ok pulse' : 'bad'}"></span><span class="name">${key}</span><span class="sub">${info.active}</span></div>
-            <div class="btns">
-              <button onclick="action('${key}','restart')">rst</button>
-              <button onclick="action('${key}','stop')">stp</button>
-              <button onclick="loadLog('${info.unit}')">log</button>
-            </div>
-          </div>`;
-        }).join('');
-
-        const ports = data.ports || [];
-        const upPorts = ports.filter(p => p.reachable).length;
-        document.getElementById('sock-summary').textContent = `${upPorts}/${ports.length}`;
-        document.getElementById('ports').innerHTML = ports.map(p =>
-          `<div class="row"><div class="left"><span class="led ${p.reachable ? 'ok' : 'bad'}"></span><span class="name">${p.name}</span></div><span class="sub">${p.proto.toUpperCase()} ${p.port}</span></div>`
-        ).join('');
-
-        const b = data.brain || {};
+        const b = lastStatus.brain || {};
         const gb = b.db_size_gb ?? (b.db_bytes ? (b.db_bytes / 1073741824).toFixed(2) : null);
         document.getElementById('db-val').textContent = gb ? `${gb} GB` : 'SQLite';
         document.getElementById('db-backend').textContent = b.backend || 'sqlite';
@@ -224,66 +371,91 @@ HTML_TEMPLATE = """<!doctype html>
         document.getElementById('db-quota').textContent = gb ? `${gb} / 64 GB (${pct}%)` : '-';
         document.getElementById('db-bar').style.width = pct + '%';
 
-        const t = b.tables || {};
-        const primary = ['pattern_candidates','pattern_scores','loops','loop_links_v2','brain_decisions','dsp_module_registry'];
-        const maxVal = Math.max(1, ...primary.map(k => Number(t[k] || 0)));
-        const funnelRows = primary.filter(k => k in t).map(k => barRow(k, t[k] || 0, maxVal));
-        document.getElementById('brain-funnel').innerHTML = funnelRows.length
-          ? funnelRows.join('')
-          : '<div class="sub">Keine Brain-Pipeline-Tabellen im aktuellen Scan.</div>';
-        const rest = Object.entries(t).filter(([k]) => !primary.includes(k));
-        document.getElementById('brain-chips').innerHTML = rest.map(([k,v]) =>
-          `<span class="chip">${k}: <b>${v}</b></span>`
+        const cat = lastDetail.catalog || {};
+        document.getElementById('dsp-val').textContent = `${cat.dsp_so_count ?? 0}/${cat.dsp_registry_count ?? '?'}`;
+
+        const ev = lastDetail.worker_eval || {};
+        document.getElementById('eval-val').textContent = ev.reward != null ? Number(ev.reward).toFixed(3) : '-';
+        document.getElementById('k-rew').textContent = ev.reward != null ? Number(ev.reward).toFixed(4) : '-';
+        document.getElementById('k-rms').textContent = ev.rms != null ? `${Number(ev.rms).toFixed(3)}/${ev.peak != null ? Number(ev.peak).toFixed(2) : '-'}` : '-';
+        document.getElementById('k-sub').textContent = ev.sub_energy != null ? Number(ev.sub_energy).toFixed(3) : '-';
+        document.getElementById('k-seed').textContent = ev.role ? `${ev.role}` : '-';
+        if (ev.reward != null) {
+          rewardHistory.push(Number(ev.reward));
+          if (rewardHistory.length > 60) rewardHistory.shift();
+          drawSpark();
+        }
+
+        const units = Object.entries(lastStatus.units || {});
+        const upUnits = units.filter(([,v]) => v.active === 'active').length;
+        document.getElementById('unit-summary').textContent = `${upUnits}/${units.length} UP`;
+        document.getElementById('units').innerHTML = units.map(([key, info]) => {
+          const ok = info.active === 'active';
+          const activeLog = info.unit === currentUnit ? 'active' : '';
+          return `<div class="row">
+            <div class="left"><span class="led ${ok ? 'ok' : 'bad'}"></span><span class="name" title="${info.unit}">${key}</span></div>
+            <div class="btns">
+              <button onclick="action('${key}','restart')">rst</button>
+              <button onclick="action('${key}','stop')">stp</button>
+              <button class="${activeLog}" onclick="loadLog('${info.unit}')">log</button>
+            </div>
+          </div>`;
+        }).join('');
+
+        const ports = lastStatus.ports || [];
+        document.getElementById('sock-summary').textContent = `${ports.filter(p=>p.reachable).length}/${ports.length}`;
+        document.getElementById('ports').innerHTML = ports.map(p =>
+          `<div class="row"><div class="left"><span class="led ${p.reachable ? 'ok' : 'bad'}"></span><span class="name">${p.name}</span></div><span class="sub">${p.proto.toUpperCase()} ${p.port}</span></div>`
         ).join('');
 
-        const mods = data.modules || [];
+        const mods = lastStatus.modules || [];
         document.getElementById('mod-count').textContent = `${mods.filter(m=>m.exists).length}/${mods.length}`;
         document.getElementById('modules').innerHTML = mods.map(m =>
-          `<div class="row"><div class="left"><span class="led ${m.exists ? 'ok' : 'bad'}"></span><span class="name">${m.name}</span><span class="sub">${m.owner}</span></div><span class="ok">${m.entries}</span></div>`
+          `<div class="row"><div class="left"><span class="led ${m.exists ? 'ok' : 'bad'}"></span><span class="name">${m.name}</span></div><span class="sub">${m.entries}</span></div>`
         ).join('');
+
+        renderBrain();
+        renderDsp();
+        if (!frozen) await loadLog(currentUnit, true);
       } finally {
-        setTimeout(() => led.classList.remove('pulse'), 300);
+        setTimeout(() => led.classList.remove('ping'), 450);
       }
     }
     async function action(key, verb) {
       await fetch('/api/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({key, action:verb}) });
       setTimeout(refresh, 400);
     }
-    async function loadLog(unit) {
+    async function loadLog(unit, silent=false) {
       currentUnit = unit;
       document.getElementById('log-unit').textContent = unit;
       const res = await fetch('/api/log?unit=' + encodeURIComponent(unit));
-      document.getElementById('logs').textContent = await res.text();
+      const txt = await res.text();
+      const pre = document.getElementById('logs');
+      const nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+      pre.textContent = txt;
+      if (!silent || nearBottom) pre.scrollTop = pre.scrollHeight;
     }
-    async function loadDetail() {
-      try {
-        const res = await fetch('/api/detail');
-        const d = await res.json();
-        const ev = d.worker_eval || {};
-        const cat = d.catalog || {};
-        const funnel = document.getElementById('brain-funnel');
-        const evHtml = ev.pattern_sig
-          ? `<div class="row"><div class="left"><span class="led ${ev.clipping ? 'bad' : 'ok pulse'}"></span><span class="name">${ev.pattern_sig}</span></div><span class="sub">rew ${ev.reward ?? '-'} · rms ${ev.rms ?? '-'}</span></div>`
-          : '';
-        const schHtml = (cat.schemas || []).length
-          ? `<div class="chips">${cat.schemas.map(s => `<span class="chip">schema: <b>${s}</b></span>`).join('')}</div>`
-          : '';
-        const hitsHtml = (cat.brain_tables || []).slice(0, 10).map(h =>
-          `<div class="row"><span class="name">${h.schema}.${h.table}</span><span class="sub">pg</span></div>`
-        ).join('');
-        if (funnel && (evHtml || schHtml || hitsHtml)) {
-          funnel.insertAdjacentHTML('beforeend', evHtml + schHtml + hitsHtml);
-        }
-      } catch (_) {}
-    }
+
+    // Splitter zum flexiblen Hochziehen des Logs
+    const splitter = document.getElementById('splitter');
+    const app = document.getElementById('app');
+    let dragging = false;
+    splitter.addEventListener('mousedown', () => { dragging = true; document.body.style.userSelect = 'none'; });
+    window.addEventListener('mouseup', () => { dragging = false; document.body.style.userSelect = ''; });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      const rect = app.getBoundingClientRect();
+      const h = Math.max(90, Math.min(rect.height - 230, rect.bottom - e.clientY - 4));
+      app.style.setProperty('--log-h', h + 'px');
+    });
+
     refresh();
-    loadDetail();
-    loadLog(currentUnit);
-    setInterval(() => { refresh(); loadDetail(); }, 4000);
+    setInterval(refresh, 4000);
   </script>
 </body>
 </html>
 """
+
 
 def run_cmd(args: list[str], timeout: float = 4.0) -> tuple[int, str]:
     try:
@@ -301,31 +473,50 @@ def check_tcp(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def discover_units() -> dict[str, str]:
+    units: dict[str, str] = {}
+    rc, out = run_cmd(
+        ["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager", "synaps*"],
+        timeout=3.0,
+    )
+    if rc == 0 and out:
+        for line in out.splitlines():
+            parts = line.split()
+            if parts and parts[0].endswith(".service"):
+                u = parts[0]
+                key = u[:-8]
+                units[key] = u
+    for u in SEED_UNITS:
+        key = u[:-8]
+        units.setdefault(key, u)
+    return dict(sorted(units.items()))
+
+
+def get_psql_base() -> list[str]:
+    dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
+    if not dsn:
+        env_file = Path("/etc/synapsbrain/brain.env")
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("SYNAPS_PG_DSN="):
+                    dsn = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+    if dsn:
+        return ["psql", "-w", dsn, "-t", "-A", "-c"]
+    return ["runuser", "-u", "postgres", "--", "psql", "-w", "-d", "synaps_brain", "-t", "-A", "-c"]
+
+
 def discover_brain_db() -> Path | None:
     env_db = os.environ.get("SYNAPS_BRAIN_DB")
-    if env_db:
-        p = Path(env_db)
-        if p.exists():
-            return p
+    if env_db and Path(env_db).exists():
+        return Path(env_db)
     if not BRAIN_DIR.exists():
         return None
-    top_candidates = sorted(
-        [x for x in list(BRAIN_DIR.glob("*.db")) + list(BRAIN_DIR.glob("*.sqlite*")) if x.is_file()],
-        key=lambda x: x.stat().st_mtime,
-        reverse=True,
-    )
-    if top_candidates:
-        return top_candidates[0]
-    fallback = sorted(
-        [
-            x
-            for x in BRAIN_DIR.rglob("*.db")
-            if x.is_file() and "backup" not in str(x).lower() and "cutover" not in str(x).lower()
-        ],
-        key=lambda x: x.stat().st_mtime,
-        reverse=True,
-    )
-    return fallback[0] if fallback else None
+    for candidate in (BRAIN_DIR / "data" / "synaps_brain.db", BRAIN_DIR / "synaps_brain.db"):
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def collect_brain_stats() -> dict[str, Any]:
@@ -334,21 +525,168 @@ def collect_brain_stats() -> dict[str, Any]:
         return {"db_path": None, "tables": {}}
     tables_out: dict[str, int] = {}
     try:
-        uri = f"file:{db_path}?mode=ro"
-        with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0) as conn:
             cur = conn.cursor()
             rows = cur.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 12"
             ).fetchall()
             for (name,) in rows:
                 try:
-                    cnt = cur.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-                    tables_out[name] = int(cnt)
+                    tables_out[name] = int(cur.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
                 except Exception:
                     tables_out[name] = -1
     except Exception as exc:
         return {"db_path": str(db_path), "error": str(exc), "tables": {}}
     return {"db_path": str(db_path), "tables": tables_out}
+
+
+def collect_postgres_stats() -> dict[str, Any] | None:
+    psql_base = get_psql_base()
+    rc_sz, out_sz = run_cmd(psql_base + ["SELECT pg_database_size(current_database());"], timeout=3.0)
+    if rc_sz != 0 or not out_sz:
+        return None
+    try:
+        db_bytes = int(out_sz.splitlines()[-1].strip())
+    except Exception:
+        return None
+
+    target_tables = [
+        "loops", "pattern_candidates", "pattern_scores", "brain_decisions",
+        "loop_links_v2", "dsp_module_registry", "orders", "products", "support_tickets", "audit_log",
+    ]
+    rc_tb, out_tb = run_cmd(
+        psql_base + ["SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;"],
+        timeout=3.0,
+    )
+    existing = set(out_tb.splitlines()) if rc_tb == 0 else set()
+    chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
+    counts: dict[str, int] = {}
+    for t in chosen:
+        rc_c, out_c = run_cmd(psql_base + [f'SELECT count(*) FROM public."{t}";'], timeout=2.5)
+        if rc_c == 0 and out_c:
+            try:
+                counts[t] = int(out_c.splitlines()[-1].strip())
+            except Exception:
+                pass
+    return {"backend": "postgres", "db_bytes": db_bytes, "db_size_gb": round(db_bytes / (1024**3), 2), "tables": counts}
+
+
+def collect_worker_eval() -> dict[str, Any]:
+    rc, out = run_cmd(
+        ["journalctl", "-u", "synapsbrain-worker.service", "-n", "160", "--no-pager"],
+        timeout=3.0,
+    )
+    if rc != 0 or not out:
+        return {}
+    last: dict[str, Any] = {}
+    for line in out.splitlines():
+        s = line.strip()
+        for key in ("seed", "role", "pattern_sig", "reward"):
+            m = re.search(rf'"{key}"\s*:\s*([^,\s]+)', s)
+            if m:
+                raw = m.group(1).strip('"')
+                if key in ("role", "pattern_sig"):
+                    last[key] = raw
+                else:
+                    try:
+                        last[key] = float(raw) if "." in raw else int(raw)
+                    except ValueError:
+                        pass
+        for metric in ("rms", "peak", "sub_energy", "spectral_centroid", "onset_density"):
+            m = re.search(rf'"{metric}"\s*:\s*([0-9.eE+-]+)', s)
+            if m:
+                try:
+                    last[metric] = float(m.group(1))
+                except ValueError:
+                    pass
+        if '"clipping"' in s:
+            last["clipping"] = "true" in s.lower()
+    return last
+
+
+def collect_detail_catalog() -> dict[str, Any]:
+    psql_base = get_psql_base()
+    schemas: list[str] = []
+    schema_counts: dict[str, int] = {}
+    rc, out = run_cmd(
+        psql_base + [
+            "SELECT table_schema, count(*) FROM information_schema.tables "
+            "WHERE table_schema NOT IN ('pg_catalog','information_schema') "
+            "GROUP BY table_schema ORDER BY table_schema;"
+        ],
+        timeout=3.0,
+    )
+    if rc == 0 and out:
+        for line in out.splitlines():
+            if "|" in line:
+                sch, cnt = line.split("|", 1)
+                schemas.append(sch.strip())
+                schema_counts[sch.strip()] = int(cnt.strip() or 0)
+
+    brain_tables: list[dict[str, Any]] = []
+    tensor_tables: list[dict[str, Any]] = []
+    rc2, out2 = run_cmd(
+        psql_base + [
+            "SELECT n.nspname, c.relname, COALESCE(s.n_live_tup, 0) "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
+            "WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') "
+            "ORDER BY n.nspname, c.relname LIMIT 120;"
+        ],
+        timeout=3.0,
+    )
+    if rc2 == 0 and out2:
+        for line in out2.splitlines():
+            parts = line.split("|")
+            if len(parts) == 3:
+                sch, tbl, rows = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                item = {"schema": sch, "table": tbl, "rows": int(rows or 0)}
+                brain_tables.append(item)
+                if sch == "tensors" or "tensor" in tbl:
+                    tensor_tables.append(item)
+
+    dsp_modules: list[dict[str, Any]] = []
+    bundle_count = 0
+    if DSP_DIR.exists():
+        bundle_count = len(list(DSP_DIR.rglob("*.synapsdsp")))
+        for so in sorted(DSP_DIR.rglob("*.so")):
+            try:
+                kb = round(so.stat().st_size / 1024, 1)
+            except OSError:
+                kb = 0.0
+            dsp_modules.append({"name": so.stem, "path": str(so), "kb": kb})
+
+    registry_count = None
+    audit_runs = None
+    rc3, out3 = run_cmd(
+        psql_base + [
+            "SELECT COALESCE((SELECT count(*) FROM public.dsp_module_registry), -1), "
+            "COALESCE((SELECT count(*) FROM dsp_audit.audit_runs), -1);"
+        ],
+        timeout=3.0,
+    )
+    if rc3 == 0 and out3:
+        parts = out3.splitlines()[-1].split("|")
+        if len(parts) == 2:
+            registry_count = int(parts[0]) if int(parts[0]) >= 0 else None
+            audit_runs = int(parts[1]) if int(parts[1]) >= 0 else None
+
+    return {
+        "schemas": schemas,
+        "schema_table_counts": schema_counts,
+        "brain_tables": brain_tables,
+        "tensor_tables": tensor_tables,
+        "tensor_summary": {
+            "tables": len(tensor_tables),
+            "total_rows": sum(x["rows"] for x in tensor_tables),
+        },
+        "dsp_path": str(DSP_DIR),
+        "dsp_so_count": len(dsp_modules),
+        "dsp_bundle_count": bundle_count,
+        "dsp_registry_count": registry_count,
+        "dsp_audit_runs": audit_runs,
+        "dsp_modules": dsp_modules,
+    }
 
 
 def collect_modules() -> list[dict[str, Any]]:
@@ -367,186 +705,10 @@ def collect_modules() -> list[dict[str, Any]]:
     return out
 
 
-
-
-def collect_postgres_stats() -> dict[str, Any] | None:
-    dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
-    if not dsn:
-        env_file = Path("/etc/synapsbrain/brain.env")
-        if env_file.exists():
-            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == "SYNAPS_PG_DSN":
-                    dsn = v.strip().strip('"').strip("'")
-                    break
-    if not dsn:
-        host = os.environ.get("SYNAPS_PG_HOST", "127.0.0.1")
-        port = os.environ.get("SYNAPS_PG_PORT", "5432")
-        db = os.environ.get("SYNAPS_PG_DB", "synaps_brain")
-        user = os.environ.get("SYNAPS_PG_USER", "synaps_brain")
-        pw = os.environ.get("SYNAPS_PG_PASSWORD", "")
-        auth = f"{user}:{pw}@" if pw else f"{user}@"
-        dsn = f"postgresql://{auth}{host}:{port}/{db}"
-
-    target_tables = [
-        "loops",
-        "pattern_candidates",
-        "pattern_scores",
-        "brain_decisions",
-        "loop_links_v2",
-        "dsp_module_registry",
-        "wav_evaluations",
-        "orders",
-        "products",
-        "support_tickets",
-        "audit_log",
-    ]
-
-    # 1) psycopg / psycopg2
-    for mod_name in ("psycopg", "psycopg2"):
-        try:
-            mod = __import__(mod_name)
-            with mod.connect(dsn, connect_timeout=2) as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT pg_database_size(current_database())")
-                    db_bytes = int(cur.fetchone()[0])
-                    cur.execute(
-                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
-                    )
-                    existing = {r[0] for r in cur.fetchall()}
-                    chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
-                    counts: dict[str, int] = {}
-                    for t in chosen:
-                        try:
-                            cur.execute(f'SELECT COUNT(*) FROM public."{t}"')
-                            counts[t] = int(cur.fetchone()[0])
-                        except Exception:
-                            conn.rollback()
-                    return {
-                        "backend": "postgres",
-                        "db_bytes": db_bytes,
-                        "db_size_gb": round(db_bytes / (1024**3), 2),
-                        "tables": counts,
-                    }
-        except Exception:
-            continue
-
-    # 2) psql Fallback (schemabewusst, kein Alles-oder-Nichts-Subselect)
-    list_sql = "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;"
-    psql_base = ["psql", "-w", dsn, "-t", "-A", "-c"]
-    rc_sz, out_sz = run_cmd(psql_base + ["SELECT pg_database_size(current_database());"], timeout=3.0)
-    if rc_sz != 0 or not out_sz:
-        psql_base = ["runuser", "-u", "postgres", "--", "psql", "-w", "-d", "synaps_brain", "-t", "-A", "-c"]
-        rc_sz, out_sz = run_cmd(psql_base + ["SELECT pg_database_size(current_database());"], timeout=3.0)
-    if rc_sz != 0 or not out_sz:
-        return None
-    try:
-        db_bytes = int(out_sz.splitlines()[-1].strip())
-    except Exception:
-        return None
-
-    rc_tb, out_tb = run_cmd(psql_base + [list_sql], timeout=3.0)
-    existing = set(out_tb.splitlines()) if rc_tb == 0 else set()
-    chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
-    counts = {}
-    for t in chosen:
-        rc_c, out_c = run_cmd(
-            psql_base + [f'SELECT count(*) FROM public."{t}";'],
-            timeout=3.0,
-        )
-        if rc_c == 0 and out_c:
-            try:
-                counts[t] = int(out_c.splitlines()[-1].strip())
-            except Exception:
-                pass
-    return {
-        "backend": "postgres",
-        "db_bytes": db_bytes,
-        "db_size_gb": round(db_bytes / (1024**3), 2),
-        "tables": counts,
-    }
-
-
-def collect_worker_eval() -> dict[str, Any]:
-    rc, out = run_cmd(
-        ["journalctl", "-u", "synapsbrain-worker.service", "-n", "120", "--no-pager"],
-        timeout=3.0,
-    )
-    if rc != 0 or not out:
-        return {}
-    last: dict[str, Any] = {}
-    for line in out.splitlines():
-        s = line.strip()
-        for key in ("seed", "role", "pattern_sig", "reward"):
-            token = f'"{key}":'
-            if token in s:
-                val = s.split(token, 1)[1].strip().rstrip(",")
-                if key in ("role", "pattern_sig"):
-                    last[key] = val.strip('"')
-                else:
-                    try:
-                        last[key] = float(val) if "." in val else int(val)
-                    except ValueError:
-                        pass
-        for m in ("rms", "peak", "sub_energy", "spectral_centroid", "onset_density"):
-            token = f'"{m}":'
-            if token in s:
-                try:
-                    last[m] = float(s.split(token, 1)[1].strip().rstrip(","))
-                except ValueError:
-                    pass
-        if '"clipping":' in s:
-            last["clipping"] = "true" in s.lower()
-    return last
-
-
-def collect_pg_schemas_and_dsp_diff() -> dict[str, Any]:
-    dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
-    psql_base = (
-        ["psql", "-w", dsn, "-t", "-A", "-c"]
-        if dsn
-        else ["runuser", "-u", "postgres", "--", "psql", "-w", "-d", "synaps_brain", "-t", "-A", "-c"]
-    )
-    schemas: list[str] = []
-    rc, out = run_cmd(
-        psql_base + ["SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' ORDER BY schema_name;"],
-        timeout=3.0,
-    )
-    if rc == 0 and out:
-        schemas = [x.strip() for x in out.splitlines() if x.strip()]
-
-    brain_hits: list[dict[str, Any]] = []
-    rc2, out2 = run_cmd(
-        psql_base + [
-            "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_schema NOT IN ('pg_catalog','information_schema') "
-            "AND (table_name ~ '(loop|pattern|brain|dsp|candidate|score|qd|bundle|seed|release)' OR table_schema <> 'public') "
-            "ORDER BY table_schema, table_name LIMIT 40;"
-        ],
-        timeout=3.0,
-    )
-    if rc2 == 0 and out2:
-        for line in out2.splitlines():
-            if "|" in line:
-                sch, tbl = line.split("|", 1)
-                brain_hits.append({"schema": sch.strip(), "table": tbl.strip()})
-
-    dsp_dir = OPT_ROOT / "synapsDSP"
-    so_stems = sorted({f.stem for f in dsp_dir.rglob("*.so")}) if dsp_dir.exists() else []
-    return {
-        "schemas": schemas,
-        "brain_tables": brain_hits,
-        "dsp_so_count": len(so_stems),
-        "dsp_so_sample": so_stems[:24],
-    }
-
-
 def collect_status() -> dict[str, Any]:
+    units_map = discover_units()
     units_out: dict[str, Any] = {}
-    for key, unit in ALLOWED_UNITS.items():
+    for key, unit in units_map.items():
         rc, state = run_cmd(["systemctl", "is-active", unit])
         units_out[key] = {"unit": unit, "active": state if rc == 0 else (state or "inactive")}
 
@@ -564,7 +726,7 @@ def collect_status() -> dict[str, Any]:
                 reachable = False
         ports_out.append({**item, "reachable": reachable})
 
-    load1, load5, load15 = os.getloadavg()
+    load1, _, _ = os.getloadavg()
     mem_total_kb = mem_avail_kb = 0
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -576,24 +738,30 @@ def collect_status() -> dict[str, Any]:
         pass
     mem_pct = round((1 - mem_avail_kb / mem_total_kb) * 100, 1) if mem_total_kb else 0.0
 
-    dsp_dir = OPT_ROOT / "synapsDSP"
-    dsp_bundles = len(list(dsp_dir.glob("*.synapsdsp"))) if dsp_dir.exists() else 0
-    dsp_so_modules = len(list(dsp_dir.rglob("*.so"))) if dsp_dir.exists() else 0
+    dsp_bundles = len(list(DSP_DIR.rglob("*.synapsdsp"))) if DSP_DIR.exists() else 0
+    dsp_so_modules = len(list(DSP_DIR.rglob("*.so"))) if DSP_DIR.exists() else 0
 
     return {
         "units": units_out,
         "ports": ports_out,
         "brain": collect_postgres_stats() or collect_brain_stats(),
         "modules": collect_modules(),
-        "host_info": {"lxc": "audio", "ip": "10.1.1.190", "load1": round(load1, 2), "mem_pct": mem_pct, "cpus": os.cpu_count() or 1},
+        "host_info": {
+            "lxc": "audio",
+            "ip": "10.1.1.190",
+            "load1": round(load1, 2),
+            "mem_pct": mem_pct,
+            "cpus": os.cpu_count() or 1,
+        },
         "manifests": {"synapsdsp_bundles": dsp_bundles, "synapsdsp_so_modules": dsp_so_modules},
     }
 
 
 def handle_unit_action(key: str, action: str) -> tuple[int, dict[str, Any]]:
-    if key not in ALLOWED_UNITS or action not in {"start", "stop", "restart"}:
+    units_map = discover_units()
+    if key not in units_map or action not in {"start", "stop", "restart"}:
         return 400, {"error": "invalid unit or action"}
-    unit = ALLOWED_UNITS[key]
+    unit = units_map[key]
     rc, out = run_cmd(["systemctl", action, unit], timeout=10.0)
     return (200 if rc == 0 else 500), {"ok": rc == 0, "output": out}
 
@@ -622,18 +790,19 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/status":
             self._send_json(200, collect_status())
         elif parsed.path == "/api/brain":
-            self._send_json(200, collect_brain_stats())
+            self._send_json(200, collect_postgres_stats() or collect_brain_stats())
         elif parsed.path == "/api/detail":
-            self._send_json(200, {"worker_eval": collect_worker_eval(), "catalog": collect_pg_schemas_and_dsp_diff()})
+            self._send_json(200, {"worker_eval": collect_worker_eval(), "catalog": collect_detail_catalog()})
         elif parsed.path == "/api/log":
+            units_map = discover_units()
             unit = "synapsbrain-worker.service"
             if "unit=" in parsed.query:
                 unit = parsed.query.split("unit=", 1)[1].split("&", 1)[0]
-            if unit not in set(ALLOWED_UNITS.values()):
+            if unit not in set(units_map.values()):
                 self.send_response(400)
                 self.end_headers()
                 return
-            _, out = run_cmd(["journalctl", "-u", unit, "-n", "60", "--no-pager"], timeout=5.0)
+            _, out = run_cmd(["journalctl", "-u", unit, "-n", "90", "--no-pager"], timeout=5.0)
             raw = html.unescape(out).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
