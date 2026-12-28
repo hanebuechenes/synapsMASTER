@@ -231,6 +231,17 @@ def collect_modules() -> list[dict[str, Any]]:
 def collect_postgres_stats() -> dict[str, Any] | None:
     dsn = os.environ.get("SYNAPS_PG_DSN", "").strip()
     if not dsn:
+        env_file = Path("/etc/synapsbrain/brain.env")
+        if env_file.exists():
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "SYNAPS_PG_DSN":
+                    dsn = v.strip().strip('"').strip("'")
+                    break
+    if not dsn:
         host = os.environ.get("SYNAPS_PG_HOST", "127.0.0.1")
         port = os.environ.get("SYNAPS_PG_PORT", "5432")
         db = os.environ.get("SYNAPS_PG_DB", "synaps_brain")
@@ -280,10 +291,11 @@ def collect_postgres_stats() -> dict[str, Any] | None:
 
     # 2) psql Fallback (schemabewusst, kein Alles-oder-Nichts-Subselect)
     list_sql = "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;"
-    rc_sz, out_sz = run_cmd(
-        ["psql", dsn, "-t", "-A", "-c", "SELECT pg_database_size(current_database());"],
-        timeout=3.0,
-    )
+    psql_base = ["psql", "-w", dsn, "-t", "-A", "-c"]
+    rc_sz, out_sz = run_cmd(psql_base + ["SELECT pg_database_size(current_database());"], timeout=3.0)
+    if rc_sz != 0 or not out_sz:
+        psql_base = ["runuser", "-u", "postgres", "--", "psql", "-w", "-d", "synaps_brain", "-t", "-A", "-c"]
+        rc_sz, out_sz = run_cmd(psql_base + ["SELECT pg_database_size(current_database());"], timeout=3.0)
     if rc_sz != 0 or not out_sz:
         return None
     try:
@@ -291,13 +303,13 @@ def collect_postgres_stats() -> dict[str, Any] | None:
     except Exception:
         return None
 
-    rc_tb, out_tb = run_cmd(["psql", dsn, "-t", "-A", "-c", list_sql], timeout=3.0)
+    rc_tb, out_tb = run_cmd(psql_base + [list_sql], timeout=3.0)
     existing = set(out_tb.splitlines()) if rc_tb == 0 else set()
     chosen = [t for t in target_tables if t in existing] or sorted(existing)[:12]
     counts = {}
     for t in chosen:
         rc_c, out_c = run_cmd(
-            ["psql", dsn, "-t", "-A", "-c", f'SELECT count(*) FROM public."{t}";'],
+            psql_base + [f'SELECT count(*) FROM public."{t}";'],
             timeout=3.0,
         )
         if rc_c == 0 and out_c:
@@ -333,6 +345,7 @@ def collect_status() -> dict[str, Any]:
         "ports": ports_out,
         "brain": collect_postgres_stats() or collect_brain_stats(),
         "modules": collect_modules(),
+        "host_info": {"lxc": "audio", "ip": "10.1.1.190"},
         "manifests": {"synapsdsp_bundles": dsp_bundles, "synapsdsp_so_modules": dsp_so_modules},
     }
 
