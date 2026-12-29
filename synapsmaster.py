@@ -24,6 +24,8 @@ MODULES: list[str] = [
     "synapsBINAURAL",
     "synapsBrain",
     "synapsDSP",
+    "synapsLOOP",
+    "synapsMASTER",
     "synapsMIX",
     "synapsNEURO",
     "synapsSAMPLE",
@@ -695,7 +697,13 @@ def collect_detail_catalog() -> dict[str, Any]:
 
 def collect_modules() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for name in MODULES:
+    names = list(dict.fromkeys(
+        MODULES + sorted(
+            d.name for d in OPT_ROOT.iterdir()
+            if d.is_dir() and d.name.startswith("synaps")
+        )
+    )) if OPT_ROOT.exists() else MODULES
+    for name in names:
         p = OPT_ROOT / name
         if p.exists():
             st = p.stat()
