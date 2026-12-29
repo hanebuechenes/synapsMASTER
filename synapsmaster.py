@@ -190,6 +190,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         <span class="pill">MEM <strong id="mem-val">-</strong></span>
         <span class="pill">DB <strong id="db-val">-</strong></span>
         <span class="pill">DSP <strong id="dsp-val">-</strong></span>
+        <a id="master-dsp-audit-link" class="pill" href="http://10.1.1.190:8099/#dsp-audit" target="_blank" rel="noopener" style="text-decoration:none;"><span id="master-dsp-audit-dot" style="width:7px;height:7px;border-radius:50%;background:#64748b;display:inline-block;margin-right:5px;"></span>audit <strong id="master-dsp-audit-text">…</strong></a>
         <span class="pill">EVAL <strong id="eval-val">-</strong></span>
       </div>
     </header>
@@ -458,6 +459,33 @@ HTML_TEMPLATE = r"""<!doctype html>
     refresh();
     setInterval(refresh, 4000);
   </script>
+
+<script>
+(() => {
+  async function refreshMasterAuditCounter() {
+    const el = document.getElementById("master-dsp-audit-text");
+    const dot = document.getElementById("master-dsp-audit-dot");
+    if (!el || !dot) return;
+    try {
+      const r = await fetch("/api/dsp-audit-summary", { cache: "no-store" });
+      const d = await r.json();
+      if (!d.ok) {
+        dot.style.background = "#f59e0b";
+        el.textContent = "offline";
+        return;
+      }
+      dot.style.background = (d.quarantined || 0) > 0 ? "#f87171" : "#4ade80";
+      el.textContent = `${d.present}/${d.registry} · ${d.quarantined}q`;
+    } catch (_) {
+      dot.style.background = "#64748b";
+      el.textContent = "n/a";
+    }
+  }
+  refreshMasterAuditCounter();
+  setInterval(refreshMasterAuditCounter, 15000);
+})();
+</script>
+
 </body>
 </html>
 """
@@ -803,6 +831,38 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, collect_status())
         elif parsed.path == "/api/brain":
             self._send_json(200, collect_postgres_stats() or collect_brain_stats())
+        elif parsed.path == "/api/dsp-audit-summary":
+            import urllib.request, json as _json
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8099/api/dsp-audit?filter_mode=all", timeout=1.5) as resp:
+                    data = _json.loads(resp.read().decode("utf-8"))
+                c = data.get("counts") or {}
+                payload = {
+                    "ok": True,
+                    "source": data.get("source") or "pg",
+                    "present": c.get("present_bundles", 0),
+                    "registry": c.get("registry_keys", 0),
+                    "quarantined": c.get("quarantined", 0),
+                    "missing": c.get("missing_non_banned", 0),
+                    "href": "http://10.1.1.190:8099/#dsp-audit",
+                }
+            except Exception:
+                payload = {
+                    "ok": False,
+                    "source": "offline",
+                    "present": 0,
+                    "registry": 0,
+                    "quarantined": 0,
+                    "missing": 0,
+                    "href": "http://10.1.1.190:8099/#dsp-audit",
+                }
+            body = _json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif parsed.path == "/api/detail":
             self._send_json(200, {"worker_eval": collect_worker_eval(), "catalog": collect_detail_catalog()})
         elif parsed.path == "/api/log":
