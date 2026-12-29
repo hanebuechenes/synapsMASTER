@@ -54,6 +54,7 @@ HTML_TEMPLATE = r"""<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>synapsMASTER // Rack</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 rx=%2712%27 fill=%27%23070a0e%27/%3E%3Crect x=%2710%27 y=%2712%27 width=%2744%27 height=%2711%27 rx=%273%27 fill=%27%23f85149%27/%3E%3Crect x=%2710%27 y=%2727%27 width=%2744%27 height=%2711%27 rx=%273%27 fill=%27%23d946ef%27/%3E%3Crect x=%2710%27 y=%2742%27 width=%2744%27 height=%2711%27 rx=%273%27 fill=%27%23e3b341%27/%3E%3Ccircle cx=%2747%27 cy=%2717.5%27 r=%272.5%27 fill=%27%23070a0e%27/%3E%3Ccircle cx=%2747%27 cy=%2732.5%27 r=%272.5%27 fill=%27%23070a0e%27/%3E%3Ccircle cx=%2747%27 cy=%2747.5%27 r=%272.5%27 fill=%27%23070a0e%27/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #070a0e;
