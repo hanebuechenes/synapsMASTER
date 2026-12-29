@@ -41,6 +41,9 @@ SEED_UNITS: list[str] = [
 PORT_CHECKS: list[dict[str, Any]] = [
     {"name": "synapsMASTER", "host": "127.0.0.1", "port": 8090, "proto": "tcp"},
     {"name": "synapsBINAURAL Admin", "host": "127.0.0.1", "port": 8096, "proto": "tcp"},
+    {"name": "synapsBrain Compact", "host": "127.0.0.1", "port": 8777, "proto": "tcp"},
+    {"name": "synapsLOOP Admin", "host": "127.0.0.1", "port": 8098, "proto": "tcp"},
+    {"name": "synapsDSP Admin", "host": "127.0.0.1", "port": 8099, "proto": "tcp"},
     {"name": "synapsNEURO Stream", "host": "127.0.0.1", "port": 8097, "proto": "tcp"},
     {"name": "synapsNEURO UDP", "host": "127.0.0.1", "port": 18765, "proto": "udp"},
 ]
